@@ -15,7 +15,6 @@ env:
   DOTNET_VERSION: |
     9.0.x
     10.0.x
-  NUGET_USER: LucHeart
   PROJECT: WebsocketLibrary/WebsocketLibrary.csproj
   FLATBUFFERS_PROJECT: WebsocketLibrary.Flatbuffers/WebsocketLibrary.Flatbuffers.csproj
   TEST_PROJECT: WebsocketLibrary.Tests/WebsocketLibrary.Tests.csproj
@@ -83,7 +82,7 @@ jobs:
         uses: NuGet/login@v1
         id: login
         with:
-          user: ${{ env.NUGET_USER }}
+          user: ${{ vars.NUGET_USER }}
 
       - name: Push to NuGet
         run: dotnet nuget push "./artifacts/*.nupkg" --source https://api.nuget.org/v3/index.json --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --skip-duplicate
