@@ -25,7 +25,7 @@ public sealed class FlatbufferWebsocketMessageCodec<TRec, TSend> : IWebsocketMes
 
     public WebSocketMessageType MessageType => WebSocketMessageType.Binary;
 
-    public TRec? Deserialize(ReadOnlyMemory<byte> buffer) => _receiveSerializer.Parse(buffer);
+    public TRec? Deserialize(Memory<byte> buffer) => _receiveSerializer.Parse(buffer);
 
     public void Serialize(TSend message, IBufferWriter<byte> destination)
     {

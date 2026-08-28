@@ -15,9 +15,9 @@ public class WebsocketMessageUtilsTests
     {
         public WebSocketMessageType MessageType { get; init; } = WebSocketMessageType.Binary;
 
-        public Func<ReadOnlyMemory<byte>, byte[]>? DeserializeOverride { get; init; }
+        public Func<Memory<byte>, byte[]>? DeserializeOverride { get; init; }
 
-        public byte[]? Deserialize(ReadOnlyMemory<byte> buffer) =>
+        public byte[]? Deserialize(Memory<byte> buffer) =>
             DeserializeOverride is not null ? DeserializeOverride(buffer) : buffer.ToArray();
 
         public void Serialize(byte[] message, IBufferWriter<byte> destination)

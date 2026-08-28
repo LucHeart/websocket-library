@@ -18,7 +18,7 @@ public sealed class JsonWebsocketMessageCodec<TRec, TSend> : IWebsocketMessageCo
 
     public WebSocketMessageType MessageType => WebSocketMessageType.Text;
 
-    public TRec? Deserialize(ReadOnlyMemory<byte> buffer) =>
+    public TRec? Deserialize(Memory<byte> buffer) =>
         JsonSerializer.Deserialize<TRec>(buffer.Span, _jsonSerializerOptions);
 
     public void Serialize(TSend message, IBufferWriter<byte> destination)

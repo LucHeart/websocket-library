@@ -34,7 +34,9 @@ public class JsonWebsocketMessageCodecTests
         var result = await WebsocketMessageUtils.ReceiveFullMessageAsync(socket, codec, 512_000,
             CancellationToken.None);
 
-        await Assert.That(result.IsT0).IsTrue();
+        // Surfaces the real parse failure instead of an opaque "expected true".
+        if (result.IsT1) throw result.AsT1.Exception;
+
         await Assert.That(result.AsT0).IsEqualTo(message);
     }
 
@@ -82,7 +84,7 @@ public class FlatbufferWebsocketMessageCodecTests
     {
         var codec = Codec();
         var socket = new FakeWebSocket();
-        var message = new TestMessage { Id = 7, Name = "hub", Payload = new byte[] { 1, 2, 3, 4 } };
+        var message = new TestMessage { Id = 7, Name = "hub", Note = "relaying" };
 
         await WebsocketMessageUtils.SendFullMessageAsync(message, socket, codec, 512_000, CancellationToken.None);
 
@@ -90,10 +92,11 @@ public class FlatbufferWebsocketMessageCodecTests
         var result = await WebsocketMessageUtils.ReceiveFullMessageAsync(socket, codec, 512_000,
             CancellationToken.None);
 
-        await Assert.That(result.IsT0).IsTrue();
+        if (result.IsT1) throw result.AsT1.Exception;
+
         await Assert.That(result.AsT0!.Id).IsEqualTo(7);
         await Assert.That(result.AsT0!.Name).IsEqualTo("hub");
-        await Assert.That(result.AsT0!.Payload!.Value.ToArray()).IsEquivalentTo(new byte[] { 1, 2, 3, 4 });
+        await Assert.That(result.AsT0!.Note).IsEqualTo("relaying");
     }
 
     /// <summary>
@@ -104,7 +107,7 @@ public class FlatbufferWebsocketMessageCodecTests
     public async Task WritesOnlyTheSerializedBytes_NotTheReservedEstimate()
     {
         var codec = Codec();
-        var message = new TestMessage { Id = 1, Name = "a", Payload = new byte[] { 9 } };
+        var message = new TestMessage { Id = 1, Name = "a", Note = "b" };
 
         using var writer = new PooledBufferWriter();
         codec.Serialize(message, writer);
@@ -113,7 +116,6 @@ public class FlatbufferWebsocketMessageCodecTests
         var reference = new byte[reserved];
         var expected = TestMessage.Serializer.Write(reference.AsSpan(), message);
 
-        // Exactly the bytes FlatSharp wrote, with none of the reserved slack trailing behind them.
         await Assert.That(writer.WrittenMemory.Length).IsEqualTo(expected);
         await Assert.That(writer.WrittenMemory.ToArray()).IsEquivalentTo(reference.Take(expected).ToArray());
     }
@@ -123,8 +125,8 @@ public class FlatbufferWebsocketMessageCodecTests
     {
         var codec = Codec();
         var socket = new FakeWebSocket();
-        var payload = Enumerable.Range(0, 30_000).Select(i => (byte)i).ToArray();
-        var message = new TestMessage { Id = 3, Name = "big", Payload = payload.AsMemory() };
+        var note = new string('x', 30_000);
+        var message = new TestMessage { Id = 3, Name = "big", Note = note };
 
         await WebsocketMessageUtils.SendFullMessageAsync(message, socket, codec, 512_000, CancellationToken.None,
             chunkSize: 4096);
@@ -135,7 +137,31 @@ public class FlatbufferWebsocketMessageCodecTests
         var result = await WebsocketMessageUtils.ReceiveFullMessageAsync(socket, codec, 512_000,
             CancellationToken.None);
 
-        await Assert.That(result.IsT0).IsTrue();
-        await Assert.That(result.AsT0!.Payload!.Value.ToArray()).IsEquivalentTo(payload);
+        if (result.IsT1) throw result.AsT1.Exception;
+
+        await Assert.That(result.AsT0!.Note).IsEqualTo(note);
+    }
+
+    /// <summary>
+    /// Regression: the codec used to take a ReadOnlyMemory, which FlatSharp rejects outright for any
+    /// schema holding a byte vector ("ReadOnlyMemory inputs may not deserialize writable memory").
+    /// Deserialize is called directly here because such a field aliases the input buffer, so its
+    /// contents are only meaningful while the test still owns that buffer.
+    /// </summary>
+    [Test]
+    public async Task Deserialize_AcceptsSchemasWithByteVectors()
+    {
+        var codec = new FlatbufferWebsocketMessageCodec<BinaryMessage, BinaryMessage>(
+            BinaryMessage.Serializer, BinaryMessage.Serializer);
+
+        var payload = Enumerable.Range(0, 256).Select(i => (byte)i).ToArray();
+
+        using var writer = new PooledBufferWriter();
+        codec.Serialize(new BinaryMessage { Payload = payload }, writer);
+
+        var buffer = writer.WrittenMemory.ToArray().AsMemory();
+        var parsed = codec.Deserialize(buffer);
+
+        await Assert.That(parsed!.Payload!.Value.ToArray()).IsEquivalentTo(payload);
     }
 }

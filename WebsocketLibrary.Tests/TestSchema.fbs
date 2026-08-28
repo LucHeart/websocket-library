@@ -1,12 +1,19 @@
-// Throwaway schema, only used to give the flatbuffer codec tests a real generated type.
+// Throwaway schema, only used to give the flatbuffer codec tests real generated types.
 
 namespace LucHeart.WebsocketLibrary.Tests.Schema;
 
 attribute "fs_serializer";
 
+// Shaped like a normal message: scalars and strings, which are copied out of the input buffer.
 table TestMessage (fs_serializer) {
     id : int;
     name : string;
+    note : string;
+}
+
+// A byte vector maps to Memory<byte>, which FlatSharp aliases straight into the input buffer and
+// refuses to parse from a read only input at all.
+table BinaryMessage (fs_serializer) {
     payload : [ubyte];
 }
 
