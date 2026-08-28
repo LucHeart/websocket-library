@@ -1,0 +1,32 @@
+<Project>
+
+    <PropertyGroup>
+        <Version>1.2.0</Version>
+        <AssemblyVersion>1.2.0</AssemblyVersion>
+        <FileVersion>1.2.0</FileVersion>
+    </PropertyGroup>
+
+    <PropertyGroup>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <LangVersion>13</LangVersion>
+    </PropertyGroup>
+
+    <PropertyGroup>
+        <LibraryTargetFrameworks>net9.0;net10.0;netstandard2.1</LibraryTargetFrameworks>
+        <TestTargetFrameworks>net9.0;net10.0</TestTargetFrameworks>
+    </PropertyGroup>
+
+    <PropertyGroup>
+        <Authors>LucHeart</Authors>
+        <Company>LucHeart</Company>
+        <PackageProjectUrl>https://github.com/LucHeart/websocket-library</PackageProjectUrl>
+        <PackageLicenseExpression>MIT</PackageLicenseExpression>
+        <PackageReadmeFile>README.md</PackageReadmeFile>
+        <RepositoryType>git</RepositoryType>
+        <RepositoryUrl>https://github.com/LucHeart/websocket-library</RepositoryUrl>
+        <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+        <IncludeSymbols>true</IncludeSymbols>
+    </PropertyGroup>
+
+</Project>

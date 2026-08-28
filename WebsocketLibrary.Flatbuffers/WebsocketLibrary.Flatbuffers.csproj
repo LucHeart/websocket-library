@@ -1,27 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <ImplicitUsings>enable</ImplicitUsings>
-        <Nullable>enable</Nullable>
+        <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
         <AssemblyName>LucHeart.WebsocketLibrary.Flatbuffers</AssemblyName>
         <RootNamespace>LucHeart.WebsocketLibrary.Flatbuffers</RootNamespace>
         <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
         <PackageId>LucHeart.WebsocketLibrary.Flatbuffers</PackageId>
         <Title>LucHeart.WebsocketLibrary.Flatbuffers</Title>
-        <Authors>LucHeart</Authors>
-        <Company>LucHeart</Company>
-        <AssemblyVersion>$(Version)</AssemblyVersion>
-        <FileVersion>$(Version)</FileVersion>
-        <Version>1.2.0</Version>
-        <TargetFrameworks>net9.0;net10.0;netstandard2.1</TargetFrameworks>
-        <LangVersion>13</LangVersion>
-        <PackageProjectUrl>https://github.com/LucHeart/websocket-library</PackageProjectUrl>
-        <PackageLicenseExpression>MIT</PackageLicenseExpression>
-        <PackageReadmeFile>README.md</PackageReadmeFile>
-        <SymbolPackageFormat>snupkg</SymbolPackageFormat>
-        <RepositoryType>git</RepositoryType>
         <PackageTags>lucheart,websocket,flatbuffers</PackageTags>
-        <IncludeSymbols>true</IncludeSymbols>
     </PropertyGroup>
 
     <ItemGroup>
