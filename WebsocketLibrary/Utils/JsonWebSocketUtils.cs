@@ -24,13 +24,14 @@ public static class JsonWebSocketUtils
             do
             {
                 result = await socket.ReceiveAsync(new Memory<byte>(buffer), cancellationToken);
-                bytes += result.Count;
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
                     return new WebsocketClosure();
                 }
 
-                if (buffer.Length + result.Count > MaxMessageSize) throw new MessageTooLongException();
+                bytes += result.Count;
+                // Guard on what has actually been accumulated, not on the rented buffer size.
+                if (bytes > MaxMessageSize) throw new MessageTooLongException();
                 
                 message.Write(buffer, 0, result.Count);
             } while (!result.EndOfMessage);

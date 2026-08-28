@@ -1,0 +1,13 @@
+// Throwaway schema, only used to give the flatbuffer codec tests a real generated type.
+
+namespace LucHeart.WebsocketLibrary.Tests.Schema;
+
+attribute "fs_serializer";
+
+table TestMessage (fs_serializer) {
+    id : int;
+    name : string;
+    payload : [ubyte];
+}
+
+root_type TestMessage;
