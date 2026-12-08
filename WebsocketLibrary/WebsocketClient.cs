@@ -1,4 +1,4 @@
-using System.Net.WebSockets;
+﻿using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using LucHeart.WebsocketLibrary.Reconnection;
@@ -36,6 +36,8 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
     private readonly uint _maxMessageSize;
 
     private Channel<TSend> _channel = Channel.CreateUnbounded<TSend>();
+
+    private Task? _messageLoop;
 
     private bool _disposed;
     private bool _isStarted;
@@ -284,8 +286,9 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
                 {
                     connected = true;
 
+                    _messageLoop = MessageLoop(_channel, currentClientWebSocket, linked);
 #pragma warning disable CS4014
-                    Run(MessageLoop(_channel, currentClientWebSocket, linked), cancellationToken);
+                    Run(_messageLoop, cancellationToken);
 #pragma warning restore CS4014
 
                     _reconnectionContext.Attempt = 0;
@@ -460,6 +463,38 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
             });
 
         return continueLoop;
+    }
+
+    /// <summary>
+    /// Sends every queued message, then closes the connection and stops the client for good, like
+    /// <see cref="DisposeAsync"/>. Messages queued after this call are refused. Cancelling stops
+    /// waiting on the queue and closes right away.
+    /// </summary>
+    public async Task CloseAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed) return;
+
+        // Completing the writer lets the send loop drain the queue and then end on its own.
+        _channel.Writer.TryComplete();
+
+        var messageLoop = _messageLoop;
+        if (messageLoop is not null)
+        {
+            try
+            {
+#if NET6_0_OR_GREATER
+                await messageLoop.WaitAsync(cancellationToken);
+#else
+                await Task.WhenAny(messageLoop, Task.Delay(Timeout.Infinite, cancellationToken));
+#endif
+            }
+            catch (OperationCanceledException)
+            {
+                // Gave up waiting on the queue, close anyway.
+            }
+        }
+
+        await DisposeAsync();
     }
 
     public async ValueTask DisposeAsync()
