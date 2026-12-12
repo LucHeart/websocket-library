@@ -156,8 +156,11 @@ public class ClientLifecycleTests
         });
         client.Start();
 
-        // All sent, the first one in a handler, the rest queued behind it.
-        await WaitFor(() => server.SentAll);
+        // All sent, and the client through its connect. The server can finish sending before the
+        // client has finished connecting, and closing mid connect just stops without receiving.
+        // Messages the client has not read yet are fine, the handshake keeps receiving until the
+        // server's close frame.
+        await WaitFor(() => server.SentAll && client.State.Value == WebsocketConnectionState.Connected);
         await client.CloseAsync();
 
         await Assert.That(handled.ToArray()).IsEquivalentTo(Enumerable.Range(0, count),
