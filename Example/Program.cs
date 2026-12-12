@@ -27,13 +27,13 @@ var json = new JsonWebsocketClient<string, object>(new Uri("ws://localhost"), ne
     Logger = loggerFactory.CreateLogger("JsonWebsocketClient"),
     ReconnectPolicy = new ExampleReconnectionPolicy()
 });
-await json.OnMessage.SubscribeAsync(s =>
+json.OnMessage.Subscribe(s =>
 {
     Console.WriteLine(s);
     return Task.CompletedTask;
 });
 
-await json.State.Updated.SubscribeAsync(state =>
+json.State.Updated.Subscribe(state =>
 {
     Console.WriteLine(state);
     return Task.CompletedTask;

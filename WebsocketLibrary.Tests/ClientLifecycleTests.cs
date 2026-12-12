@@ -57,7 +57,7 @@ public class ClientLifecycleTests
 
         var received = new ConcurrentQueue<int>();
         var client = new JsonWebsocketClient<int, int>(new Uri($"ws://localhost:{port}/"));
-        await client.OnMessage.SubscribeAsync(message =>
+        client.OnMessage.Subscribe(message =>
         {
             received.Enqueue(message);
             return Task.CompletedTask;
@@ -102,7 +102,7 @@ public class ClientLifecycleTests
 
             var connectErrors = 0;
             var client = new JsonWebsocketClient<int, int>(new Uri($"ws://127.0.0.1:{port}/"));
-            await client.OnConnectError.SubscribeAsync(_ =>
+            client.OnConnectError.Subscribe(_ =>
             {
                 Interlocked.Increment(ref connectErrors);
                 return Task.CompletedTask;
@@ -149,7 +149,7 @@ public class ClientLifecycleTests
 
         var handled = new ConcurrentQueue<int>();
         var client = new JsonWebsocketClient<int, int>(server.Uri);
-        await client.OnMessage.SubscribeAsync(async message =>
+        client.OnMessage.Subscribe(async message =>
         {
             await Task.Delay(200);
             handled.Enqueue(message);
@@ -181,7 +181,7 @@ public class ClientLifecycleTests
         var client = new JsonWebsocketClient<int, int>(server.Uri,
             new WebsocketClientOptions { MessageDispatch = mode });
         var closed = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await client.OnMessage.SubscribeAsync(async _ =>
+        client.OnMessage.Subscribe(async _ =>
         {
             var started = DateTime.UtcNow;
             await client.CloseAsync();
@@ -232,7 +232,7 @@ public class ClientLifecycleTests
                 () => Task.FromResult<OneOf.OneOf<WebsocketConnectOptions, OneOf.Types.Error>>(new OneOf.Types.Error()),
                 new WebsocketClientOptions { ReconnectPolicy = new FixedDelayPolicy(TimeSpan.Zero) });
             var seen = new ConcurrentQueue<WebsocketConnectionState>();
-            await client.State.Updated.SubscribeAsync(state =>
+            client.State.Updated.Subscribe(state =>
             {
                 seen.Enqueue(state);
                 return Task.CompletedTask;

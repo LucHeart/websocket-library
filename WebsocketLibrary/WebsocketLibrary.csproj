@@ -13,25 +13,19 @@
     <ItemGroup>
       <PackageReference Include="Microsoft.IO.RecyclableMemoryStream" Version="4.0.1" />
       <PackageReference Include="OneOf" Version="3.0.271" />
-      <PackageReference Include="OpenShock.MinimalEvents" Version="0.0.1" />
+      <PackageReference Include="OpenShock.MinimalEvents" Version="1.0.0" />
       <PackageReference Include="PolySharp" Version="1.17.1">
         <PrivateAssets>all</PrivateAssets>
         <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       </PackageReference>
     </ItemGroup>
 
-    <ItemGroup Condition="'$(TargetFramework)' != 'netstandard2.1'">
+    <ItemGroup>
         <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
     </ItemGroup>
 
-    <!--
-        The netstandard build is what every runtime without its own build here picks up, .NET 9 and
-        .NET 8 included. The 11.x packages bring System.Diagnostics.DiagnosticSource 11, which those
-        runtimes' networking code cannot load (MissingMethodException on DNS lookups, so no
-        connection to a hostname works at all). Keep this build on the 10.x line.
-    -->
+    <!-- Built into .NET 10 and later, only the netstandard build needs them as packages. -->
     <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.1'">
-        <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
         <PackageReference Include="System.Text.Json" Version="11.0.1" />
         <PackageReference Include="System.Threading.Channels" Version="11.0.1" />
     </ItemGroup>

@@ -134,7 +134,7 @@ public class MessageDispatchTests
         options ??= new WebsocketClientOptions();
         options.MessageDispatch = mode;
         var client = new JsonWebsocketClient<int, int>(new Uri($"ws://localhost:{port}/"), options);
-        await client.OnMessage.SubscribeAsync(handler);
+        client.OnMessage.Subscribe(handler);
 
         try
         {

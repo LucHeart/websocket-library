@@ -15,7 +15,7 @@ public class AsyncUpdatableVariableTests
         var variable = new AsyncUpdatableVariable<int>(0);
         var seen = new ConcurrentQueue<int>();
 
-        await variable.Updated.SubscribeAsync(async value =>
+        variable.Updated.Subscribe(async value =>
         {
             if (value == 1) await Task.Delay(100);
             seen.Enqueue(value);
@@ -36,7 +36,7 @@ public class AsyncUpdatableVariableTests
         var variable = new AsyncUpdatableVariable<int>(0);
         var seen = new ConcurrentQueue<int>();
 
-        await variable.Updated.SubscribeAsync(value =>
+        variable.Updated.Subscribe(value =>
         {
             seen.Enqueue(value);
             if (value == 1) throw new InvalidOperationException("subscriber failure");
@@ -59,7 +59,7 @@ public class AsyncUpdatableVariableTests
         var variable = new AsyncUpdatableVariable<string?>(null);
         var notifications = 0;
 
-        await variable.Updated.SubscribeAsync(_ =>
+        variable.Updated.Subscribe(_ =>
         {
             Interlocked.Increment(ref notifications);
             return Task.CompletedTask;
