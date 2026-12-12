@@ -31,7 +31,13 @@ public sealed class AsyncUpdatableVariable<T>(T internalValue) : IAsyncUpdatable
                 // fires whatever the previous notification's outcome, so a throwing subscriber does
                 // not stall the chain.
                 _notifyTail = _notifyTail
-                    .ContinueWith(_ => _updated.InvokeAsyncParallel(value), CancellationToken.None,
+                    .ContinueWith(previous =>
+                        {
+                            // A throwing subscriber faults its link of the chain. Observe it, or it
+                            // surfaces as an UnobservedTaskException.
+                            _ = previous.Exception;
+                            return _updated.InvokeAsyncParallel(value);
+                        }, CancellationToken.None,
                         TaskContinuationOptions.None, TaskScheduler.Default)
                     .Unwrap();
             }

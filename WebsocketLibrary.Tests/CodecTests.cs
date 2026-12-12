@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -118,6 +119,41 @@ public class FlatbufferWebsocketMessageCodecTests
 
         await Assert.That(writer.WrittenMemory.Length).IsEqualTo(expected);
         await Assert.That(writer.WrittenMemory.ToArray()).IsEquivalentTo(reference.Take(expected).ToArray());
+    }
+
+    /// <summary>
+    /// Regression: FlatSharp leaves alignment padding untouched, and the writer is pooled, so the
+    /// padding used to carry bytes of earlier messages onto the wire. Showed up as the test above
+    /// failing only when the pool handed out a used array, on CI but not locally.
+    /// </summary>
+    [Test]
+    public async Task DoesNotLeakStaleBytesFromTheWriter()
+    {
+        var codec = Codec();
+        var message = new TestMessage { Id = 1, Name = "a", Note = "b" };
+
+        var dirty = new DirtyBufferWriter(4096);
+        codec.Serialize(message, dirty);
+
+        var reference = new byte[TestMessage.Serializer.GetMaxSize(message)];
+        var expected = TestMessage.Serializer.Write(reference.AsSpan(), message);
+
+        await Assert.That(dirty.Written.ToArray()).IsEquivalentTo(reference.Take(expected).ToArray(),
+            TUnit.Assertions.Enums.CollectionOrdering.Matching);
+    }
+
+    /// <summary>
+    /// Hands out memory full of 0xAA, like a pooled array that held another message before.
+    /// </summary>
+    private sealed class DirtyBufferWriter(int size) : IBufferWriter<byte>
+    {
+        private readonly byte[] _buffer = Enumerable.Repeat((byte)0xAA, size).ToArray();
+        private int _written;
+
+        public ReadOnlyMemory<byte> Written => _buffer.AsMemory(0, _written);
+        public void Advance(int count) => _written += count;
+        public Memory<byte> GetMemory(int sizeHint = 0) => _buffer.AsMemory(_written);
+        public Span<byte> GetSpan(int sizeHint = 0) => _buffer.AsSpan(_written);
     }
 
     [Test]

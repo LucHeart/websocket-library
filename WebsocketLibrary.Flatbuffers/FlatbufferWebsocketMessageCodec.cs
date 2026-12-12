@@ -36,6 +36,12 @@ public sealed class FlatbufferWebsocketMessageCodec<TRec, TSend> : IWebsocketMes
     {
         var maxSize = _sendSerializer.GetMaxSize(message);
         var span = destination.GetSpan(maxSize);
+
+        // FlatSharp writes the fields only and leaves the alignment padding between them as it
+        // finds it. The writer's memory is typically pooled, so without this the padding would
+        // carry bytes of whatever was serialized into it before, onto the wire.
+        span.Slice(0, maxSize).Clear();
+
         var written = _sendSerializer.Write(span, message);
         destination.Advance(written);
     }
