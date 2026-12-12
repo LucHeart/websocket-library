@@ -145,8 +145,6 @@ public class FlatbufferWebsocketMessageCodecTests
     /// <summary>
     /// Regression: the codec used to take a ReadOnlyMemory, which FlatSharp rejects outright for any
     /// schema holding a byte vector ("ReadOnlyMemory inputs may not deserialize writable memory").
-    /// Deserialize is called directly here because such a field aliases the input buffer, so its
-    /// contents are only meaningful while the test still owns that buffer.
     /// </summary>
     [Test]
     public async Task Deserialize_AcceptsSchemasWithByteVectors()
@@ -161,6 +159,31 @@ public class FlatbufferWebsocketMessageCodecTests
 
         var buffer = writer.WrittenMemory.ToArray().AsMemory();
         var parsed = codec.Deserialize(buffer);
+
+        await Assert.That(parsed!.Payload!.Value.ToArray()).IsEquivalentTo(payload);
+    }
+
+    /// <summary>
+    /// Regression: the receive buffer is pooled and reused for the next message right after
+    /// Deserialize returns, while the handlers run later. A byte vector aliases its input, so the
+    /// codec has to parse from its own copy or the handlers see the next message's bytes.
+    /// </summary>
+    [Test]
+    public async Task Deserialize_SurvivesTheBufferBeingReused()
+    {
+        var codec = new FlatbufferWebsocketMessageCodec<BinaryMessage, BinaryMessage>(
+            BinaryMessage.Serializer, BinaryMessage.Serializer);
+
+        var payload = Enumerable.Range(0, 256).Select(i => (byte)i).ToArray();
+
+        using var writer = new PooledBufferWriter();
+        codec.Serialize(new BinaryMessage { Payload = payload }, writer);
+
+        var buffer = writer.WrittenMemory.ToArray().AsMemory();
+        var parsed = codec.Deserialize(buffer);
+
+        // What the pool does to the buffer once the next message comes in.
+        buffer.Span.Fill(0xFF);
 
         await Assert.That(parsed!.Payload!.Value.ToArray()).IsEquivalentTo(payload);
     }

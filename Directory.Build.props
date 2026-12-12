@@ -1,20 +1,20 @@
 <Project>
 
     <PropertyGroup>
-        <Version>1.2.0</Version>
-        <AssemblyVersion>1.2.0</AssemblyVersion>
-        <FileVersion>1.2.0</FileVersion>
+        <Version>1.3.0</Version>
+        <AssemblyVersion>1.3.0</AssemblyVersion>
+        <FileVersion>1.3.0</FileVersion>
     </PropertyGroup>
 
     <PropertyGroup>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
-        <LangVersion>13</LangVersion>
+        <LangVersion>15</LangVersion>
     </PropertyGroup>
 
     <PropertyGroup>
-        <LibraryTargetFrameworks>net9.0;net10.0;netstandard2.1</LibraryTargetFrameworks>
-        <TestTargetFrameworks>net9.0;net10.0</TestTargetFrameworks>
+        <LibraryTargetFrameworks>net10.0;net11.0;netstandard2.1</LibraryTargetFrameworks>
+        <TestTargetFrameworks>net10.0;net11.0</TestTargetFrameworks>
     </PropertyGroup>
 
     <PropertyGroup>

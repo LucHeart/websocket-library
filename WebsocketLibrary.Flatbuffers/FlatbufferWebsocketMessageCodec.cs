@@ -25,7 +25,12 @@ public sealed class FlatbufferWebsocketMessageCodec<TRec, TSend> : IWebsocketMes
 
     public WebSocketMessageType MessageType => WebSocketMessageType.Binary;
 
-    public TRec? Deserialize(Memory<byte> buffer) => _receiveSerializer.Parse(buffer);
+    /// <remarks>
+    /// Parses from a private copy. FlatSharp keeps referencing its input, for byte vectors in every
+    /// mode and for every field in lazy and progressive mode, while the buffer handed in here is
+    /// recycled as soon as this returns, long before the message handlers have run.
+    /// </remarks>
+    public TRec? Deserialize(Memory<byte> buffer) => _receiveSerializer.Parse(buffer.ToArray().AsMemory());
 
     public void Serialize(TSend message, IBufferWriter<byte> destination)
     {

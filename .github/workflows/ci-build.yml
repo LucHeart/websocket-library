@@ -13,10 +13,10 @@ on:
 name: ci-build
 
 env:
-  # Both, the projects target net9.0 and net10.0 and the tests run against each.
+  # The projects target net10.0 and net11.0 and the tests run against each.
   DOTNET_VERSION: |
-    9.0.x
     10.0.x
+    11.0.x
   REGISTRY: ghcr.io
   TEST_PROJECT: WebsocketLibrary.Tests/WebsocketLibrary.Tests.csproj
 
@@ -43,11 +43,11 @@ jobs:
       # TUnit test projects are self-executing. "dotnet test" is not used here: its .NET 10
       # Microsoft.Testing.Platform bridge does not line up with the platform version TUnit ships,
       # so it fails outright rather than running anything.
-      - name: Test (net9.0)
-        run: dotnet run --project ${{ env.TEST_PROJECT }} --configuration Release --framework net9.0 --no-build
-
       - name: Test (net10.0)
         run: dotnet run --project ${{ env.TEST_PROJECT }} --configuration Release --framework net10.0 --no-build
+
+      - name: Test (net11.0)
+        run: dotnet run --project ${{ env.TEST_PROJECT }} --configuration Release --framework net11.0 --no-build
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

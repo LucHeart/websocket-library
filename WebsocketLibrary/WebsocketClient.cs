@@ -35,12 +35,48 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
     private readonly TimeSpan _keepAliveTimeout;
     private readonly uint _maxMessageSize;
 
+    /// <summary>
+    /// Upper bound for each step of closing: sending the close frame, waiting for the server to
+    /// answer it, and waiting for the message handlers to finish.
+    /// </summary>
+    private readonly TimeSpan _closeTimeout;
+
     private Channel<TSend> _channel = Channel.CreateUnbounded<TSend>();
+
+    /// <summary>
+    /// Received messages waiting for the dispatch loop, only used in
+    /// <see cref="MessageDispatchMode.Ordered"/>. Lives as long as the client, not the connection,
+    /// so messages that came in just before a disconnect are still delivered.
+    /// </summary>
+    private readonly Channel<TRec>? _receivedMessages;
+
+    private Task? _dispatchLoop;
+
+    // Set while code runs inside the connection lifetime (OnConnected, OnConnectError,
+    // OnDisconnected) or the ordered dispatch loop (OnMessage). CloseAsync waits for both to wind
+    // down, which would hang when it is called from inside one of them, so it skips that wait.
+    private readonly AsyncLocal<bool> _inLifetime = new();
+    private readonly AsyncLocal<bool> _inDispatchLoop = new();
 
     private Task? _messageLoop;
 
-    private bool _disposed;
-    private bool _isStarted;
+    /// <summary>
+    /// The running <see cref="WebsocketLifetime"/>, so <see cref="CloseAsync"/> can wait for the
+    /// server to answer its close frame.
+    /// </summary>
+    private Task? _currentLifetime;
+
+    // Ints rather than bools so they can be flipped atomically on every target.
+    private int _disposed;
+    private int _isStarted;
+
+    /// <summary>
+    /// Guards <see cref="_closeRequested"/> together with swapping <see cref="_channel"/>, so a
+    /// reconnect can never hand out a fresh, open send channel after <see cref="CloseAsync"/>.
+    /// </summary>
+    private readonly object _closeLock = new();
+    private bool _closeRequested;
+    private Task? _closeTask;
 
     public WebsocketClient(WebsocketConnectHook connectHook, IWebsocketMessageCodec<TRec, TSend> codec,
         WebsocketClientOptions? options = null) : this(codec, options)
@@ -72,21 +108,99 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
         _keepAliveTimeout = options?.KeepAliveTimeout ?? WebsocketClientOptions.DefaultKeepAliveTimeout;
         _maxMessageSize = options?.MaxMessageSize ?? WebsocketClientOptions.DefaultMaxMessageSize;
 
+        _closeTimeout = options?.CloseTimeout ?? WebsocketClientOptions.DefaultCloseTimeout;
+        if (_closeTimeout < TimeSpan.Zero && _closeTimeout != Timeout.InfiniteTimeSpan)
+            throw new ArgumentOutOfRangeException(nameof(options), _closeTimeout,
+                "CloseTimeout must be zero or more, or Timeout.InfiniteTimeSpan");
+
+        if ((options?.MessageDispatch ?? MessageDispatchMode.Ordered) == MessageDispatchMode.Ordered)
+            _receivedMessages = CreateReceiveQueue(options);
+
         if (options is null) return;
         _headers = options.Headers;
     }
 
+    private Channel<TRec> CreateReceiveQueue(WebsocketClientOptions? options)
+    {
+        var capacity = options?.ReceiveQueueCapacity;
+        if (capacity is null)
+        {
+            return Channel.CreateUnbounded<TRec>(new UnboundedChannelOptions
+            {
+                SingleReader = true,
+                SingleWriter = true
+            });
+        }
+
+        if (capacity < 1)
+            throw new ArgumentOutOfRangeException(nameof(options), capacity,
+                "ReceiveQueueCapacity must be at least 1, or null for no limit");
+
+        var fullMode = options!.ReceiveQueueFullMode switch
+        {
+            ReceiveQueueFullMode.Wait => BoundedChannelFullMode.Wait,
+            ReceiveQueueFullMode.DropOldest => BoundedChannelFullMode.DropOldest,
+            ReceiveQueueFullMode.DropIncoming => BoundedChannelFullMode.DropWrite,
+            var unknown => throw new ArgumentOutOfRangeException(nameof(options), unknown,
+                "Unknown ReceiveQueueFullMode")
+        };
+
+        return Channel.CreateBounded<TRec>(new BoundedChannelOptions(capacity.Value)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = fullMode
+        }, _ => _logger?.LogWarning("Receive queue full, dropped a message"));
+    }
+
     /// <summary>
     /// Queues a message for sending. Messages queued while disconnected are dropped when the
-    /// connection is rebuilt.
+    /// connection is rebuilt. Throws <see cref="ChannelClosedException"/> once the client is closed,
+    /// stopped or disposed.
     /// </summary>
-    public ValueTask QueueMessage(TSend data) =>
-        _channel.Writer.WriteAsync(data, _dispose.Token);
+    public ValueTask QueueMessage(TSend data)
+    {
+        // The channel is unbounded, so TryWrite only fails once CloseAsync completed it.
+        if (_dispose.IsCancellationRequested || !_channel.Writer.TryWrite(data))
+            return new ValueTask(Task.FromException(new ChannelClosedException()));
+
+        return default;
+    }
 
     public IAsyncUpdatable<WebsocketConnectionState> State => _state;
 
     private readonly AsyncUpdatableVariable<WebsocketConnectionState> _state =
         new(WebsocketConnectionState.NotStarted);
+
+    private readonly object _stateLock = new();
+    private bool _stateFinal;
+
+    /// <summary>
+    /// Moves to the given state, unless the client has already ended. The background loops wind
+    /// down on their own after a close or dispose, and must not flip the state back to, say,
+    /// <see cref="WebsocketConnectionState.WaitingForReconnect"/> on their way out.
+    /// </summary>
+    private void SetState(WebsocketConnectionState state)
+    {
+        lock (_stateLock)
+        {
+            if (_stateFinal) return;
+            _state.Value = state;
+        }
+    }
+
+    /// <summary>
+    /// The client has ended, <see cref="WebsocketConnectionState.Disconnected"/> for good.
+    /// </summary>
+    private void SetFinalState()
+    {
+        lock (_stateLock)
+        {
+            if (_stateFinal) return;
+            _stateFinal = true;
+            _state.Value = WebsocketConnectionState.Disconnected;
+        }
+    }
 
     public IAsyncMinimalEventObservable<TRec> OnMessage => _onMessage;
     private readonly AsyncMinimalEvent<TRec> _onMessage = new();
@@ -105,7 +219,7 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
 
     /// <summary>
     /// Raised when a connection attempt fails. Lets a consumer inspect the failure and decide it is
-    /// terminal, for example by calling <see cref="StopAsync"/> on a rejected handshake.
+    /// terminal, for example by calling <see cref="CloseAsync"/> on a rejected handshake.
     /// </summary>
     public IAsyncMinimalEventObservable<Exception> OnConnectError => _onConnectError;
     private readonly AsyncMinimalEvent<Exception> _onConnectError = new();
@@ -153,68 +267,69 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
     /// <returns>False if it has been started before, or disposed</returns>
     public bool Start()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) == 1)
         {
-            _logger?.LogWarning("StartAsync called after disposed, ignoring");
+            _logger?.LogWarning("Start called after disposed, ignoring");
             return false;
         }
 
-#if NET7_0_OR_GREATER
-        if (Interlocked.CompareExchange(ref _isStarted, true, false))
+        if (Interlocked.Exchange(ref _isStarted, 1) == 1)
         {
-            _logger?.LogWarning("StartAsync called while already started, ignoring");
-            return false;
-        }
-#else
-        if(_isStarted)
-        {
-            _logger?.LogWarning("StartAsync called while already started, ignoring");
+            _logger?.LogWarning("Start called while already started, ignoring");
             return false;
         }
 
-        _isStarted = true;
-#endif
-
-
+        if (_receivedMessages is not null) _dispatchLoop = Run(() => DispatchLoop(_receivedMessages));
         Run(ReconnectionLoop);
 
         return true;
     }
 
     /// <summary>
-    /// Stops the client for good. Use this when reconnecting would be pointless, for example when
-    /// the credentials were rejected. The client cannot be started again afterwards.
+    /// The single consumer behind <see cref="MessageDispatchMode.Ordered"/>. Awaits every message's
+    /// handlers before taking the next one, so messages are handled in arrival order.
     /// </summary>
-    public async Task StopAsync()
+    private async Task DispatchLoop(Channel<TRec> receivedMessages)
     {
-        if (_dispose.IsCancellationRequested) return;
-
-        _logger?.LogInformation("Stopping websocket client");
+        _inDispatchLoop.Value = true;
 
         try
         {
-#if NET7_0_OR_GREATER
-            await _dispose.CancelAsync();
-#else
-            _dispose.Cancel();
-            await Task.CompletedTask;
-#endif
+            await foreach (var message in receivedMessages.Reader.ReadAllAsync(_dispose.Token))
+            {
+                try
+                {
+                    await _onMessage.InvokeAsyncParallel(message);
+                }
+                catch (Exception e)
+                {
+                    // One failing handler must not stop delivery of everything after it.
+                    _logger?.LogError(e, "Error in message handler");
+                }
+            }
         }
-        catch (ObjectDisposedException)
+        catch (OperationCanceledException)
         {
-            return;
+            // Client stopped or disposed
         }
-
-        _state.Value = WebsocketConnectionState.Disconnected;
     }
+
+    /// <summary>
+    /// Stops the client for good. Same as <see cref="CloseAsync"/>, which it now forwards to.
+    /// </summary>
+    [Obsolete("Use CloseAsync, which ends the client the same way but closes the connection cleanly. " +
+              "StopAsync will be removed in 2.0.")]
+    public Task StopAsync() => CloseAsync();
 
     private async Task ReconnectionLoop()
     {
-        while (!_dispose.IsCancellationRequested)
+        while (!_dispose.IsCancellationRequested && !IsCloseRequested)
         {
             try
             {
-                await WebsocketLifetime();
+                var lifetime = WebsocketLifetime();
+                _currentLifetime = lifetime;
+                await lifetime;
             }
             catch (OperationCanceledException) when (_dispose.IsCancellationRequested)
             {
@@ -225,16 +340,16 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
                 _logger?.LogError(e, "Error in websocket lifetime, reconnecting...");
             }
 
-            if (_dispose.IsCancellationRequested)
+            if (_dispose.IsCancellationRequested || IsCloseRequested)
             {
-                _logger?.LogWarning("Dispose requested, not reconnecting");
+                _logger?.LogInformation("Client closed or disposed, not reconnecting");
                 break;
             }
 
-            _state.Value = WebsocketConnectionState.WaitingForReconnect;
+            SetState(WebsocketConnectionState.WaitingForReconnect);
 
             _reconnectionContext.Attempt += 1;
-            var waitTime = _reconnectPolicy.NextReconnectionDelay(_reconnectionContext);
+            var waitTime = NextReconnectionDelay();
             _logger?.LogInformation("Waiting for {WaitTime} before reconnecting, attempt {Attempt}", waitTime,
                 _reconnectionContext.Attempt);
 
@@ -248,12 +363,41 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
             }
         }
 
-        _state.Value = WebsocketConnectionState.Disconnected;
+        SetFinalState();
+    }
+
+    private static readonly IReconnectPolicy FallbackReconnectPolicy = new DefaultReconnectPolicy();
+
+    // Task.Delay rejects anything above int.MaxValue milliseconds.
+    private static readonly TimeSpan MaxReconnectionDelay = TimeSpan.FromMilliseconds(int.MaxValue);
+
+    /// <summary>
+    /// Asks the policy for the next delay. A misbehaving policy must not end the reconnect loop,
+    /// which would leave the client stuck in <see cref="WebsocketConnectionState.WaitingForReconnect"/>
+    /// for good, so a throw falls back to the default policy and the delay is clamped to what
+    /// <see cref="Task.Delay(TimeSpan, CancellationToken)"/> accepts.
+    /// </summary>
+    private TimeSpan NextReconnectionDelay()
+    {
+        TimeSpan delay;
+        try
+        {
+            delay = _reconnectPolicy.NextReconnectionDelay(_reconnectionContext);
+        }
+        catch (Exception e)
+        {
+            _logger?.LogError(e, "Reconnect policy threw, falling back to the default policy");
+            delay = FallbackReconnectPolicy.NextReconnectionDelay(_reconnectionContext);
+        }
+
+        if (delay < TimeSpan.Zero) return TimeSpan.Zero;
+        return delay > MaxReconnectionDelay ? MaxReconnectionDelay : delay;
     }
 
     private async Task WebsocketLifetime()
     {
-        _state.Value = WebsocketConnectionState.Connecting;
+        _inLifetime.Value = true;
+        SetState(WebsocketConnectionState.Connecting);
 
         var connectionToken = new CancellationTokenSource();
         _currentConnectionToken = connectionToken;
@@ -264,7 +408,15 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
         {
             var cancellationToken = linked.Token;
 
-            _channel = Channel.CreateUnbounded<TSend>();
+            var channel = Channel.CreateUnbounded<TSend>();
+            lock (_closeLock)
+            {
+                // CloseAsync already completed the previous channel. Hand out a completed one too,
+                // so nothing queued after the close is accepted.
+                if (_closeRequested) channel.Writer.TryComplete();
+                _channel = channel;
+            }
+
             ClientWebSocket currentClientWebSocket;
             _clientWebSocket = currentClientWebSocket = new ClientWebSocket();
 
@@ -286,36 +438,27 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
                 {
                     connected = true;
 
-                    _messageLoop = MessageLoop(_channel, currentClientWebSocket, linked);
-#pragma warning disable CS4014
-                    Run(_messageLoop, cancellationToken);
-#pragma warning restore CS4014
+                    _messageLoop = MessageLoop(channel, currentClientWebSocket, linked);
+                    ObserveFaults(_messageLoop);
 
                     _reconnectionContext.Attempt = 0;
-                    _state.Value = WebsocketConnectionState.Connected;
+                    SetState(WebsocketConnectionState.Connected);
 
                     await _onConnected.InvokeAsyncParallel();
 
                     await NewReceiveLoop(currentClientWebSocket, cancellationToken);
                 }
 
-                // Only send close if the socket is still open, this allows us to close the websocket from inside the logic
-                // We send close if the client sent a close message though
-                if (currentClientWebSocket is { State: WebSocketState.Open or WebSocketState.CloseReceived })
+                // The receive loop ended while the socket is still usable, for example because the
+                // server sent its close frame. Answer it, so the handshake completes on both ends.
+                try
                 {
-                    try
-                    {
-                        await currentClientWebSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure,
-                            "Normal closure", _dispose.Token);
-                    }
-                    catch (TaskCanceledException) when (_dispose.IsCancellationRequested)
-                    {
-                        // Ignore, this happens when the websocket is disposed
-                    }
-                    catch (Exception e)
-                    {
-                        _logger?.LogDebug(e, "Error during close handshake");
-                    }
+                    await CloseConnectionAsync(currentClientWebSocket, WebSocketCloseStatus.NormalClosure,
+                        "Normal closure");
+                }
+                catch (Exception e)
+                {
+                    _logger?.LogDebug(e, "Error during close handshake");
                 }
             }
             finally
@@ -365,6 +508,12 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
 
             _logger?.LogInformation("Connected to websocket");
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Stopped or disposed mid connect. Not a connection failure, so no error event.
+            _logger?.LogDebug("Connect cancelled");
+            return false;
+        }
         catch (Exception e)
         {
             _logger?.LogError(e, "Error while connecting to websocket");
@@ -390,14 +539,15 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
         {
             try
             {
-                if (webSocket.State is WebSocketState.CloseReceived or WebSocketState.CloseSent
-                    or WebSocketState.Closed)
+                if (webSocket.State is WebSocketState.CloseReceived or WebSocketState.Closed)
                 {
-                    // Client or we sent close message or both, we will close the connection after this
+                    // The server closed, we will close the connection after this
                     return;
                 }
 
-                if (webSocket.State != WebSocketState.Open)
+                // CloseSent keeps receiving: after our close frame the server may still send a few
+                // messages before its own close frame, which is what ends the handshake.
+                if (webSocket.State is not (WebSocketState.Open or WebSocketState.CloseSent))
                 {
                     _logger?.LogWarning("WebSocket is not open [{State}], aborting", webSocket.State);
                     webSocket.Abort();
@@ -440,21 +590,47 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
                 if (request is null)
                 {
                     _logger?.LogWarning("Received null data from client");
-                    await ForceClose(webSocket, WebSocketCloseStatus.InvalidPayloadData, "Null message received");
+                    await CloseConnectionAsync(webSocket, WebSocketCloseStatus.InvalidPayloadData, "Null message received");
                     return false;
                 }
 
 
+                if (_receivedMessages is not null)
+                {
+                    // Only fails when bounded in Wait mode and full. Unbounded, or in a drop mode,
+                    // this never blocks the receive side.
+                    if (!_receivedMessages.Writer.TryWrite(request))
+                    {
+                        try
+                        {
+                            await _receivedMessages.Writer.WriteAsync(request, cancellationToken);
+                        }
+                        catch (ChannelClosedException)
+                        {
+                            // Disposed while waiting for room, nobody is handling messages anymore.
+                            return false;
+                        }
+                    }
+                }
+                else
+                {
 #pragma warning disable CS4014
-                Run(async () => await _onMessage.InvokeAsyncParallel(request));
+                    Run(async () =>
+                    {
+                        // Detached from the lifetime, so CloseAsync from a handler can still wait
+                        // for the close handshake.
+                        _inLifetime.Value = false;
+                        await _onMessage.InvokeAsyncParallel(request);
+                    });
 #pragma warning restore CS4014
+                }
 
                 return true;
             },
             async failed =>
             {
                 _logger?.LogWarning(failed.Exception, "Deserialization failed for websocket message");
-                await ForceClose(webSocket, WebSocketCloseStatus.InvalidPayloadData, "Invalid message received");
+                await CloseConnectionAsync(webSocket, WebSocketCloseStatus.InvalidPayloadData, "Invalid message received");
                 return false;
             }, closure =>
             {
@@ -465,129 +641,217 @@ public class WebsocketClient<TRec, TSend> : IAsyncDisposable
         return continueLoop;
     }
 
-    /// <summary>
-    /// Sends every queued message, then closes the connection and stops the client for good, like
-    /// <see cref="DisposeAsync"/>. Messages queued after this call are refused. Cancelling stops
-    /// waiting on the queue and closes right away.
-    /// </summary>
-    public async Task CloseAsync(CancellationToken cancellationToken = default)
+    private bool IsCloseRequested
     {
-        if (_disposed) return;
-
-        // Completing the writer lets the send loop drain the queue and then end on its own.
-        _channel.Writer.TryComplete();
-
-        var messageLoop = _messageLoop;
-        if (messageLoop is not null)
+        get
         {
-            try
-            {
-#if NET6_0_OR_GREATER
-                await messageLoop.WaitAsync(cancellationToken);
-#else
-                await Task.WhenAny(messageLoop, Task.Delay(Timeout.Infinite, cancellationToken));
-#endif
-            }
-            catch (OperationCanceledException)
-            {
-                // Gave up waiting on the queue, close anyway.
-            }
+            lock (_closeLock) return _closeRequested;
         }
-
-        await DisposeAsync();
     }
 
-    public async ValueTask DisposeAsync()
-    {
-        if (_disposed) return;
-        _disposed = true;
 
-        if (_clientWebSocket is not null)
+    /// <summary>
+    /// Ends the client gracefully and for good. In order:
+    /// <list type="number">
+    /// <item>sends every queued message, later ones are refused and the client stops reconnecting,</item>
+    /// <item>runs the close handshake, still receiving until the server answers the close frame,</item>
+    /// <item>lets the message handlers finish every message received up to then,</item>
+    /// <item>disposes the client.</item>
+    /// </list>
+    /// Steps 2 and 3 wait up to <see cref="WebsocketClientOptions.CloseTimeout"/> each, 5 seconds by
+    /// default. Cancelling stops waiting and closes right away.
+    /// When not connected there is nothing to wait for and the client just stops, which is what to
+    /// call from <see cref="OnConnectError"/> when reconnecting is pointless. Safe to call from
+    /// inside the client's own event handlers. Calling it again returns the close in progress.
+    /// </summary>
+    public Task CloseAsync(CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _disposed) == 1) return Task.CompletedTask;
+
+        lock (_closeLock)
         {
+            if (_closeTask is not null) return _closeTask;
+
+            _closeRequested = true;
+            // Completing the writer lets the send loop drain the queue and then end on its own.
+            _channel.Writer.TryComplete();
+
+            return _closeTask = CloseCoreAsync(cancellationToken);
+        }
+    }
+
+    private async Task CloseCoreAsync(CancellationToken cancellationToken)
+    {
+        // Leave the lock in CloseAsync before doing any real work.
+        await Task.Yield();
+
+        // 1. Queued messages
+        var messageLoop = _messageLoop;
+        if (messageLoop is not null) await WaitQuietly(messageLoop, cancellationToken);
+
+        // 2. Close handshake
+        var webSocket = _clientWebSocket;
+        var lifetime = _currentLifetime;
+        if (webSocket is { State: WebSocketState.Open or WebSocketState.CloseReceived } &&
+            !cancellationToken.IsCancellationRequested)
+        {
+            using var timeout = new CancellationTokenSource(_closeTimeout);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+
             try
             {
-                await ForceClose(_clientWebSocket, WebSocketCloseStatus.NormalClosure, "Normal close");
+                // Not CloseConnectionAsync: that also cuts the connection, and the receive loop has
+                // to stay alive until the server's answer arrives.
+                await webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Normal closure", linked.Token);
+
+                // The receive loop ends the connection once the server's close frame arrives.
+                // Called from inside the lifetime, waiting for it would wait for ourselves.
+                if (lifetime is not null && !_inLifetime.Value) await WaitQuietly(lifetime, linked.Token);
             }
             catch (Exception e)
             {
-                _logger?.LogError(e, "Error closing during dispose");
+                _logger?.LogDebug(e, "Close handshake did not complete, closing anyway");
+            }
+        }
+
+        // 3. Received messages still waiting for their handlers. Nothing more comes in now.
+        _receivedMessages?.Writer.TryComplete();
+        var dispatchLoop = _dispatchLoop;
+        if (dispatchLoop is not null && !_inDispatchLoop.Value && !cancellationToken.IsCancellationRequested)
+        {
+            using var timeout = new CancellationTokenSource(_closeTimeout);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+            await WaitQuietly(dispatchLoop, linked.Token);
+        }
+
+        // 4.
+        await DisposeAsync();
+    }
+
+    /// <summary>
+    /// Waits for the task, giving up when the token fires. Faults are not rethrown, they are
+    /// logged where the task runs.
+    /// </summary>
+    private static async Task WaitQuietly(Task task, CancellationToken cancellationToken)
+    {
+        try
+        {
+#if NET6_0_OR_GREATER
+            await task.WaitAsync(cancellationToken);
+#else
+            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellationToken.Register(() => cancelled.TrySetResult(true)))
+            {
+                await Task.WhenAny(task, cancelled.Task);
+            }
+#endif
+        }
+        catch (Exception)
+        {
+            // Cancelled, or the task itself failed. Either way there is nothing left to wait for.
+        }
+    }
+
+    /// <summary>
+    /// Ends the client right away: sends a close frame without waiting for the answer, drops the
+    /// connection and whatever is still queued or waiting for a handler. Use <see cref="CloseAsync"/>
+    /// to end it gracefully instead.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+
+        _receivedMessages?.Writer.TryComplete();
+
+        var webSocket = _clientWebSocket;
+        if (webSocket is not null)
+        {
+            try
+            {
+                await CloseConnectionAsync(webSocket, WebSocketCloseStatus.NormalClosure, "Normal closure");
+            }
+            catch (Exception e)
+            {
+                _logger?.LogDebug(e, "Could not send close frame during dispose");
             }
 
-            _clientWebSocket.Abort();
+            webSocket.Abort();
         }
 
-        try
-        {
 #if NET7_0_OR_GREATER
-            await _dispose.CancelAsync();
+        await _dispose.CancelAsync();
 #else
-            _dispose.Cancel();
+        _dispose.Cancel();
 #endif
-        }
-        catch (ObjectDisposedException)
-        {
-            return;
-        }
 
-        _state.Value = WebsocketConnectionState.Disconnected;
-        _dispose.Dispose();
+        // _dispose is deliberately not disposed. The background loops may still read its token
+        // after this point, which throws once it is disposed, and without a timer it holds nothing
+        // that needs releasing.
+        SetFinalState();
     }
 
-    private async Task ForceClose(ClientWebSocket webSocket, WebSocketCloseStatus closeStatus,
+    /// <summary>
+    /// Ends the current connection: sends a close frame with the given status, if the socket can
+    /// still send one, then cuts the connection. The client itself carries on and reconnects,
+    /// unless it is being closed or disposed. The one place a connection gets closed.
+    /// </summary>
+    private async Task CloseConnectionAsync(ClientWebSocket webSocket, WebSocketCloseStatus closeStatus,
         string? statusDescription)
     {
+        // The close frame has to go out before the connection token is cancelled. Cancelling it
+        // cancels the pending ReceiveAsync, and ClientWebSocket aborts the whole socket when a
+        // receive is cancelled, so afterwards there is nothing left to send the close frame on.
         try
         {
-            var currentConnectionToken = _currentConnectionToken;
+            if (webSocket is { State: WebSocketState.CloseReceived or WebSocketState.Open })
+            {
+                using var timeout = new CancellationTokenSource(_closeTimeout);
+                await webSocket.CloseOutputAsync(closeStatus, statusDescription, timeout.Token);
+            }
+        }
+        finally
+        {
+            try
+            {
+                var currentConnectionToken = _currentConnectionToken;
 #if NET7_0_OR_GREATER
-            if (currentConnectionToken is not null) await currentConnectionToken.CancelAsync();
+                if (currentConnectionToken is not null) await currentConnectionToken.CancelAsync();
 #else
-            currentConnectionToken?.Cancel();
+                currentConnectionToken?.Cancel();
 #endif
-        }
-        catch (ObjectDisposedException)
-        {
-            // Connection already torn down
-        }
-
-        if (webSocket is { State: WebSocketState.CloseReceived or WebSocketState.Open })
-        {
-            await webSocket.CloseOutputAsync(closeStatus, statusDescription, _dispose.Token);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Connection already torn down
+            }
         }
     }
 
-    private Task Run(Func<Task?> function, CancellationToken cancellationToken = default,
-        [CallerFilePath] string file = "",
+    /// <summary>
+    /// Runs the function on the thread pool, logging it if it faults.
+    /// </summary>
+    private Task Run(Func<Task> function, [CallerFilePath] string file = "",
         [CallerMemberName] string member = "", [CallerLineNumber] int line = -1)
     {
-        var task = Task.Run(function, cancellationToken);
-        task.ContinueWith(
-            t =>
-            {
-                if (!t.IsFaulted) return;
-                var index = file.LastIndexOf('\\');
-                if (index == -1) index = file.LastIndexOf('/');
-                _logger?.LogError(t.Exception,
-                    "Error during task execution. {File}::{Member}:{Line} - Stack: {Stack}",
-                    file.Substring(index + 1, file.Length - index - 1), member, line, t.Exception?.StackTrace);
-            }, TaskContinuationOptions.OnlyOnFaulted);
+        var task = Task.Run(function);
+        ObserveFaults(task, file, member, line);
         return task;
     }
 
-    private Task Run(Task? function, CancellationToken cancellationToken = default, [CallerFilePath] string file = "",
+    /// <summary>
+    /// Logs the task's exception if it faults, so a fire and forget task does not fail silently.
+    /// </summary>
+    private void ObserveFaults(Task task, [CallerFilePath] string file = "",
         [CallerMemberName] string member = "", [CallerLineNumber] int line = -1)
     {
-        var task = Task.Run(() => function, cancellationToken);
-        task.ContinueWith(
-            t =>
+        task.ContinueWith(t =>
             {
-                if (!t.IsFaulted) return;
                 var index = file.LastIndexOf('\\');
                 if (index == -1) index = file.LastIndexOf('/');
                 _logger?.LogError(t.Exception,
-                    "Error during task execution. {File}::{Member}:{Line} - Stack: {Stack}",
-                    file.Substring(index + 1, file.Length - index - 1), member, line, t.Exception?.StackTrace);
-            }, TaskContinuationOptions.OnlyOnFaulted);
-        return task;
+                    "Error during task execution. {File}::{Member}:{Line}",
+                    file.Substring(index + 1), member, line);
+            }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 }

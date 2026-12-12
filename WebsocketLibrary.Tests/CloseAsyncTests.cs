@@ -21,6 +21,7 @@ public class CloseAsyncTests
         listener.Start();
 
         var received = 0;
+        WebSocketCloseStatus? closeStatus = null;
         var accept = listener.GetContextAsync();
         var server = Task.Run(async () =>
         {
@@ -32,13 +33,18 @@ public class CloseAsyncTests
                 while (true)
                 {
                     var result = await webSocket.ReceiveAsync(buffer, CancellationToken.None);
-                    if (result.MessageType == WebSocketMessageType.Close) return;
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        closeStatus = result.CloseStatus;
+                        return;
+                    }
+
                     if (result.EndOfMessage) received++;
                 }
             }
             catch (WebSocketException)
             {
-                // The client aborts right after sending its close frame, which ends the read too.
+                // No close frame arrived, the client just dropped the connection. Asserted below.
             }
         });
 
@@ -54,6 +60,8 @@ public class CloseAsyncTests
 
         await server.WaitAsync(TimeSpan.FromSeconds(10));
         await Assert.That(received).IsEqualTo(count);
+        // A graceful close has to end with a close frame, not a dropped connection.
+        await Assert.That(closeStatus).IsEqualTo(WebSocketCloseStatus.NormalClosure);
     }
 
     /// <summary>

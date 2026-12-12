@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
         <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
@@ -11,25 +11,29 @@
     </PropertyGroup>
 
     <ItemGroup>
-      <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.11" />
-      <PackageReference Include="Microsoft.IO.RecyclableMemoryStream" Version="3.0.1" />
+      <PackageReference Include="Microsoft.IO.RecyclableMemoryStream" Version="4.0.1" />
       <PackageReference Include="OneOf" Version="3.0.271" />
       <PackageReference Include="OpenShock.MinimalEvents" Version="0.0.1" />
-      <PackageReference Include="PolySharp" Version="1.16.0">
+      <PackageReference Include="PolySharp" Version="1.17.1">
         <PrivateAssets>all</PrivateAssets>
         <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       </PackageReference>
-
-
     </ItemGroup>
 
+    <ItemGroup Condition="'$(TargetFramework)' != 'netstandard2.1'">
+        <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
+    </ItemGroup>
+
+    <!--
+        The netstandard build is what every runtime without its own build here picks up, .NET 9 and
+        .NET 8 included. The 11.x packages bring System.Diagnostics.DiagnosticSource 11, which those
+        runtimes' networking code cannot load (MissingMethodException on DNS lookups, so no
+        connection to a hostname works at all). Keep this build on the 10.x line.
+    -->
     <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.1'">
-        <PackageReference Include="System.ComponentModel.Annotations" Version="5.0.0"/>
-        <PackageReference Include="System.Net.Http.Json" Version="10.0.11" />
-        <PackageReference Include="System.Text.Json" Version="10.0.11" />
-        <PackageReference Include="System.Threading" Version="4.3.0" />
-        <PackageReference Include="System.Threading.Channels" Version="10.0.11" />
-        <PackageReference Include="System.Threading.Tasks.Extensions" Version="4.6.3" />
+        <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.16" />
+        <PackageReference Include="System.Text.Json" Version="10.0.16" />
+        <PackageReference Include="System.Threading.Channels" Version="10.0.16" />
     </ItemGroup>
 
     <ItemGroup>
