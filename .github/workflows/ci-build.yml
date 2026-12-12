@@ -14,7 +14,9 @@ name: ci-build
 
 env:
   # The projects target net10.0 and net11.0 and the tests run against each.
+  # 9.0.x is not a target, FlatSharp's schema compiler used by the tests runs on .NET 9.
   DOTNET_VERSION: |
+    9.0.x
     10.0.x
     11.0.x
   REGISTRY: ghcr.io

@@ -264,7 +264,9 @@ public class ClientLifecycleTests
     [Test]
     public async Task CloseAsync_HonoursCloseTimeout()
     {
-        using var server = new EchoCloseServer(0, answerClose: false);
+        // Not HttpListener: its websocket answers the close frame on its own on Linux, so it
+        // cannot play a server that never does.
+        using var server = new SilentServer();
 
         var client = new JsonWebsocketClient<int, int>(server.Uri,
             new WebsocketClientOptions { CloseTimeout = TimeSpan.FromMilliseconds(300) });
@@ -292,6 +294,74 @@ public class ClientLifecycleTests
             .Throws<ArgumentOutOfRangeException>();
     }
 
+    /// <summary>
+    /// Bare TCP server that performs the websocket upgrade by hand, then only ever reads. It never
+    /// sends a single frame, so a close frame from the client is never answered, on any platform.
+    /// </summary>
+    private sealed class SilentServer : IDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stop = new();
+
+        // Held in a field so nothing about the connection is left for the GC to reclaim while the
+        // test runs, which would close it behind the test's back.
+        private TcpClient? _connection;
+
+        public SilentServer()
+        {
+            _listener.Start();
+            Uri = new Uri($"ws://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/");
+            _ = Task.Run(ServeAsync);
+        }
+
+        public Uri Uri { get; }
+
+        private async Task ServeAsync()
+        {
+            try
+            {
+                _connection = await _listener.AcceptTcpClientAsync(_stop.Token);
+                var stream = _connection.GetStream();
+
+                // Read the upgrade request up to the blank line ending its headers.
+                var request = new StringBuilder();
+                var buffer = new byte[1024];
+                while (!request.ToString().Contains("\r\n\r\n"))
+                {
+                    var read = await stream.ReadAsync(buffer, _stop.Token);
+                    if (read == 0) return;
+                    request.Append(Encoding.ASCII.GetString(buffer, 0, read));
+                }
+
+                var key = request.ToString().Split("\r\n")
+                    .First(line => line.StartsWith("Sec-WebSocket-Key:", StringComparison.OrdinalIgnoreCase))
+                    .Split(':', 2)[1].Trim();
+                var accept = Convert.ToBase64String(System.Security.Cryptography.SHA1.HashData(
+                    Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    $"Sec-WebSocket-Accept: {accept}\r\n\r\n"), _stop.Token);
+
+                // Swallow whatever the client sends, the close frame included, and never answer.
+                while (await stream.ReadAsync(buffer, _stop.Token) > 0)
+                {
+                }
+            }
+            catch (Exception)
+            {
+                // Stopped, or the client dropped the connection. Either way the test is over.
+            }
+        }
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            _connection?.Dispose();
+            _listener.Stop();
+        }
+    }
+
     private sealed class FixedDelayPolicy(TimeSpan delay) : LucHeart.WebsocketLibrary.Reconnection.IReconnectPolicy
     {
         public TimeSpan NextReconnectionDelay(LucHeart.WebsocketLibrary.Reconnection.ReconnectionContext context) =>
@@ -306,7 +376,7 @@ public class ClientLifecycleTests
         private readonly HttpListener _listener = new();
         private volatile bool _sentAll;
 
-        public EchoCloseServer(int count, bool answerClose = true)
+        public EchoCloseServer(int count)
         {
             var port = FreePort();
             Uri = new Uri($"ws://localhost:{port}/");
@@ -328,8 +398,6 @@ public class ClientLifecycleTests
                     if (result.MessageType != WebSocketMessageType.Close) continue;
 
                     ClientCloseStatus = result.CloseStatus;
-                    // Leave the client hanging, as a server that went unresponsive would.
-                    if (!answerClose) await Task.Delay(Timeout.Infinite);
                     await webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye",
                         CancellationToken.None);
                     return;
