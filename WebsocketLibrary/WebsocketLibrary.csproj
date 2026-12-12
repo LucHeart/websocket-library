@@ -31,9 +31,9 @@
         connection to a hostname works at all). Keep this build on the 10.x line.
     -->
     <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.1'">
-        <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.16" />
-        <PackageReference Include="System.Text.Json" Version="10.0.16" />
-        <PackageReference Include="System.Threading.Channels" Version="10.0.16" />
+        <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
+        <PackageReference Include="System.Text.Json" Version="11.0.1" />
+        <PackageReference Include="System.Threading.Channels" Version="11.0.1" />
     </ItemGroup>
 
     <ItemGroup>
